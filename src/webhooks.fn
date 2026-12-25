@@ -1,0 +1,261 @@
+package webhooks
+
+import basex
+import octets
+import std.bytes
+import std.format
+import std.parse
+import std.text
+import vec
+
+// Tells why a message is not trusted.
+enum Refusal {
+    // A header is missing or cannot be read.
+    Unreadable
+    // The message is older or newer than the clock allows.
+    WrongTime
+    // No signature fits. The message was changed, or somebody else sent it.
+    WrongSignature
+}
+
+// Checks messages, and signs them, with the secrets that both sides know.
+struct Signer {
+    secrets vec.Vec<octets.Octets>
+    leeway u64
+
+    // Adds a former secret. Messages signed with it are still taken.
+    fn AddOld(&self, secret octets.Octets) void {
+        self.secrets.Push(secret.Copy())
+    }
+
+    // Sets how many seconds a message may be off, 300 unless this is called.
+    fn Allow(&self, seconds u64) void {
+        self.leeway = seconds
+    }
+
+    // Signs with the first secret.
+    fn mac(self, place usize, data octets.Octets) octets.Octets {
+        const secret = self.secrets.At(place, copied) else {
+            panic("no such secret")
+        }
+        const out = bytes.HmacSha256(secret.Bytes(), data.Bytes()) else {
+            panic("cannot sign")
+        }
+        octets.FromBytes(out)
+    }
+
+    fn holds(self, data octets.Octets, tag octets.Octets) bool {
+        var at usize = 0
+        while at < self.secrets.Len() {
+            const right = self.mac(at, data)
+            if bytes.ConstantTimeEqual(right.Bytes(), tag.Bytes()) return true
+            at += 1
+        }
+        false
+    }
+
+    fn isNear(self, moment u64, now u64) bool {
+        if moment > now return moment - now <= self.leeway
+        now - moment <= self.leeway
+    }
+
+    // Checks what was signed at a moment, with any of some signatures.
+    fn check(
+        self,
+        data octets.Octets,
+        tags vec.Vec<octets.Octets>,
+        moment u64,
+        now u64
+    ) Result<void, Refusal> {
+        if tags.IsEmpty() return .Err(.Unreadable)
+        var isRight = false
+        tags.Each(
+            fn(at usize, tag octets.Octets) void capture(
+                self,
+                data,
+                &isRight
+            ) {
+                if self.holds(data, tag) {
+                    isRight = true
+                }
+            }
+        )
+        if !isRight return .Err(.WrongSignature)
+        if !self.isNear(moment, now) return .Err(.WrongTime)
+        .Ok()
+    }
+
+    // Returns the header `webhook-signature` of Standard Webhooks. The headers
+    // `webhook-id` and `webhook-timestamp` hold the same identifier and the
+    // same seconds since 1970.
+    fn Sign(self, id String, moment u64, body bytes.Bytes) String {
+        const data = standard(id, moment, body)
+        "v1," + basex.Encode(self.mac(0, data), .Base64)
+    }
+
+    // Checks the headers `webhook-id`, `webhook-timestamp` and
+    // `webhook-signature` of Standard Webhooks, which Svix and many others
+    // send. Remember the identifier to notice a message that comes twice.
+    fn Check(
+        self,
+        id String,
+        timestamp String,
+        signature String,
+        body bytes.Bytes,
+        now u64
+    ) Result<void, Refusal> {
+        const moment = parse.U64(timestamp) else {
+            return .Err(.Unreadable)
+        }
+        if id == "" return .Err(.Unreadable)
+        var tags = vec.New<octets.Octets>()
+        const parts = split(signature, 32)
+        parts.Each(fn(at usize, part String) void capture(&tags) {
+            const value = after(part, "v1,") else {
+                return
+            }
+            const tag = basex.Decode(value, .Base64) else {
+                return
+            }
+            tags.Push($tag)
+        })
+        self.check(standard(id, moment, body), tags, moment, now)
+    }
+
+    // Checks the header `X-Hub-Signature-256` that GitHub sends. It has no
+    // time, so remember `X-GitHub-Delivery` to notice a message that comes
+    // twice.
+    fn CheckGitHub(
+        self,
+        signature String,
+        body bytes.Bytes
+    ) Result<void, Refusal> {
+        const tags = tagsAfter(signature, "sha256=")
+        self.check(octets.FromBytes(body), tags, 0, 0)
+    }
+
+    // Checks the header `Stripe-Signature`.
+    fn CheckStripe(
+        self,
+        signature String,
+        body bytes.Bytes,
+        now u64
+    ) Result<void, Refusal> {
+        var time = ""
+        const parts = split(signature, 44)
+        parts.Each(fn(at usize, part String) void capture(&time) {
+            const value = after(part, "t=") else {
+                return
+            }
+            time = value
+        })
+        const moment = parse.U64(time) else {
+            return .Err(.Unreadable)
+        }
+        const data = joined(time + ".", body)
+        self.check(data, tagsAfter(signature, "v1="), moment, now)
+    }
+
+    // Checks the headers `X-Slack-Request-Timestamp` and `X-Slack-Signature`.
+    fn CheckSlack(
+        self,
+        timestamp String,
+        signature String,
+        body bytes.Bytes,
+        now u64
+    ) Result<void, Refusal> {
+        const moment = parse.U64(timestamp) else {
+            return .Err(.Unreadable)
+        }
+        const data = joined("v0:" + timestamp + ":", body)
+        self.check(data, tagsAfter(signature, "v0="), moment, now)
+    }
+}
+
+fn copied(value octets.Octets) octets.Octets {
+    value.Copy()
+}
+
+fn standard(id String, moment u64, body bytes.Bytes) octets.Octets {
+    joined(id + "." + format.U64(moment) + ".", body)
+}
+
+fn joined(start String, body bytes.Bytes) octets.Octets {
+    var out = octets.FromText(start)
+    out.AddBytes(body)
+    out
+}
+
+fn after(value String, start String) Option<String> {
+    if !text.StartsWith(value, start) return .None
+    const rest = text.Slice(
+        value,
+        text.ByteLen(start),
+        text.ByteLen(value)
+    ) else {
+        return .None
+    }
+    .Some(rest)
+}
+
+// Reads the signatures in hexadecimal that follow a name.
+fn tagsAfter(signature String, name String) vec.Vec<octets.Octets> {
+    var out = vec.New<octets.Octets>()
+    const parts = split(signature, 44)
+    parts.Each(fn(at usize, part String) void capture(name, &out) {
+        const value = after(part, name) else {
+            return
+        }
+        const tag = octets.FromHex(value) else {
+            return
+        }
+        out.Push($tag)
+    })
+    out
+}
+
+// Cuts a header at a sign, without the blanks around the parts.
+fn split(value String, sign u64) vec.Vec<String> {
+    const data = octets.FromText(value)
+    var out = vec.New<String>()
+    var start usize = 0
+    var at usize = 0
+    while at <= data.Len() {
+        if at == data.Len() || data.At(at) == sign {
+            while start < at && data.At(start) == 32 {
+                start += 1
+            }
+            match data.Part(start, at).Text() {
+                Some(part): out.Push($part)
+                None: {}
+            }
+            start = at + 1
+        }
+        at += 1
+    }
+    out
+}
+
+// Makes a signer of a secret as bytes, as GitHub, Stripe and Slack use it: the
+// bytes are those of the text itself.
+fn New(secret octets.Octets) Signer {
+    var secrets = vec.New<octets.Octets>()
+    secrets.Push(secret.Copy())
+    Signer { secrets = secrets leeway = 300 }
+}
+
+// Reads a secret of Standard Webhooks, which is base64 after `whsec_`.
+fn ParseSecret(secret String) Option<octets.Octets> {
+    const value = after(secret, "whsec_") else {
+        return basex.Decode(secret, .Base64)
+    }
+    basex.Decode(value, .Base64)
+}
+
+// Draws a secret for Standard Webhooks.
+fn NewSecret() String {
+    const drawn = bytes.Random(32) else {
+        panic("no random bytes")
+    }
+    "whsec_" + basex.Encode(octets.FromBytes(drawn), .Base64)
+}
